@@ -352,7 +352,7 @@ func (o *JSAdvisoryConfig) Validate() error {
 			errs = append(errs, fmt.Errorf("external_account_config.metrics_account_token_position is required when importing metrics from external accounts"))
 		case o.ExternalAccountConfig.MetricsAccountTokenPosition > len(metricsTokens):
 			errs = append(errs, fmt.Errorf("external_account_config.metrics_account_token_position is greater than the number of tokens in external_account_config.metrics_subject"))
-		case metricsTokens[o.ExternalAccountConfig.AdvisoryAccountTokenPosition-1] != "*":
+		case metricsTokens[o.ExternalAccountConfig.MetricsAccountTokenPosition-1] != "*":
 			errs = append(errs, fmt.Errorf("external_account_config.metrics_subject must have a wildcard token at the position specified by external_account_config.metrics_account_token_position"))
 		}
 
@@ -595,10 +595,13 @@ func (o *jsAdvisoryListener) advisoryHandler(m *nats.Msg) {
 		o.metrics.jsRestoreDuration.WithLabelValues(accountName, event.Stream).Observe(event.End.Sub(event.Start).Seconds())
 
 	case *advisory.JSSnapshotCreateAdvisoryV1:
-		o.metrics.jsSnapshotSizeCtr.WithLabelValues(accountName, event.Stream).Add(float64(event.BlkSize * event.NumBlks))
+		o.metrics.jsSnapshotSizeCtr.WithLabelValues(accountName, event.Stream).Add(float64(event.State.Bytes))
 
 	case *advisory.JSSnapshotCompleteAdvisoryV1:
-		o.metrics.jsSnapthotDuration.WithLabelValues(accountName, event.Stream).Observe(event.End.Sub(event.Start).Seconds())
+		// Since nats-server 2.15 failed snapshots also send a complete advisory, with Error set.
+		if event.Error == "" {
+			o.metrics.jsSnapthotDuration.WithLabelValues(accountName, event.Stream).Observe(event.End.Sub(event.Start).Seconds())
+		}
 
 	case *advisory.JSConsumerLeaderElectedV1:
 		o.metrics.jsConsumerLeaderElected.WithLabelValues(accountName, event.Stream).Inc()
@@ -830,6 +833,13 @@ func (w *jsAdvisoryFSWatcher) start() error {
 				if err := w.handleWatcherEvent(event); err != nil {
 					w.logger.Warn(err)
 				}
+			// Errors is unbuffered: fsnotify delivers no further events until an
+			// error is received or the watcher is closed
+			case err, ok := <-watcher.Errors:
+				if !ok {
+					return
+				}
+				w.logger.Warnf("JetStream advisories filesystem watcher error: %v", err)
 			case <-stopCh:
 				return
 			}
@@ -854,10 +864,12 @@ func (w *jsAdvisoryFSWatcher) stop() {
 	w.watcher = nil
 }
 
+// startAdvisoriesInDir logs entries that fail to load and continues the walk.
 func (w *jsAdvisoryFSWatcher) startAdvisoriesInDir() fs.WalkDirFunc {
 	return func(path string, info fs.DirEntry, err error) error {
 		if err != nil {
-			return err
+			w.logger.Warnf("could not read advisory path: %s, error: %v", path, err)
+			return nil
 		}
 
 		// skip directories starting with '..'
@@ -880,10 +892,14 @@ func (w *jsAdvisoryFSWatcher) startAdvisoriesInDir() fs.WalkDirFunc {
 
 		adv, err := NewJetStreamAdvisoryConfigFromFile(path)
 		if err != nil {
-			return fmt.Errorf("could not create advisory from path: %s, error: %v", path, err)
+			w.logger.Warnf("could not create advisory from path: %s, error: %v", path, err)
+			return nil
 		}
 
-		return w.am.Set(adv)
+		if err := w.am.Set(adv); err != nil {
+			w.logger.Warn(err)
+		}
+		return nil
 	}
 }
 

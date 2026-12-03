@@ -223,8 +223,10 @@ func newSurveyorConnPool(opts *Options, registry *prometheus.Registry) *natsConn
 				opts.Logger.Warnf("Error: name=%q err=%v", c.Opts.Name, err)
 			}
 		}),
-		//TODO: this should be -1, right?
-		nats.MaxReconnects(10240),
+		// Nothing replaces a closed pooled connection, so never give up on one,
+		// not even on repeated auth errors (e.g. a rolled back password change).
+		nats.MaxReconnects(-1),
+		nats.IgnoreAuthErrorAbort(),
 	)
 
 	if opts.TLSFirst {
@@ -454,11 +456,7 @@ func (s *Surveyor) startJetStreamAdvisories() {
 		s.logger.Warnf("could not start JetStream advisories filesystem watcher: %s", err)
 	}
 
-	err = filepath.WalkDir(dir, s.jsAdvisoryFSWatcher.startAdvisoriesInDir())
-	if err != nil {
-		s.logger.Warnf("error traversing JetStream advisories dir: %s, error: %s", dir, err)
-		return
-	}
+	_ = filepath.WalkDir(dir, s.jsAdvisoryFSWatcher.startAdvisoriesInDir())
 }
 
 func (s *Surveyor) startJetStreamConfigList() {
@@ -506,11 +504,7 @@ func (s *Surveyor) startServiceObservations() {
 		s.logger.Warnf("could not start service observations filesystem watcher: %s", err)
 	}
 
-	err = filepath.WalkDir(dir, s.serviceObsFSWatcher.startObservationsInDir())
-	if err != nil {
-		s.logger.Warnf("error traversing service observations dir: %s, error: %s", dir, err)
-		return
-	}
+	_ = filepath.WalkDir(dir, s.serviceObsFSWatcher.startObservationsInDir())
 }
 
 func (s *Surveyor) ServiceObservationManager() *ServiceObsManager {
@@ -527,7 +521,7 @@ func (s *Surveyor) Start() error {
 	defer s.Unlock()
 
 	if s.running {
-		if s.conn != nil && s.conn.IsConnected() {
+		if s.conn != nil && !s.conn.IsClosed() {
 			// already running
 			return nil
 		}
@@ -609,6 +603,11 @@ func (s *Surveyor) Stop() {
 
 	if s.jsConfigListListener != nil {
 		s.jsConfigListListener.Stop()
+	}
+
+	if s.conn != nil {
+		s.conn.Close()
+		s.conn = nil
 	}
 
 	s.connProvider.Close(true)

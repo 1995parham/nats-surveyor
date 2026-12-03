@@ -55,25 +55,30 @@ var CollectJszIds = map[CollectJsz][]string{
 
 // statzDescs holds the metric descriptions
 type statzDescs struct {
-	Info             *GaugeVec
-	Start            *GaugeVec
-	Uptime           *GaugeVec
-	Mem              *GaugeVec
-	GoMemLimit       *GaugeVec
-	Cores            *GaugeVec
-	CPU              *GaugeVec
-	Connections      *GaugeVec
-	TotalConnections *CounterVec
-	ActiveAccounts   *GaugeVec
-	NumSubs          *GaugeVec
-	SentMsgs         *CounterVec
-	SentBytes        *CounterVec
-	RecvMsgs         *CounterVec
-	RecvBytes        *CounterVec
-	SlowConsumers    *GaugeVec
-	RTT              *GaugeVec
-	Routes           *GaugeVec
-	Gateways         *GaugeVec
+	Info                *GaugeVec
+	Start               *GaugeVec
+	Uptime              *GaugeVec
+	Mem                 *GaugeVec
+	GoMemLimit          *GaugeVec
+	GoMaxProcs          *GaugeVec
+	Cores               *GaugeVec
+	CPU                 *GaugeVec
+	Connections         *GaugeVec
+	TotalConnections    *CounterVec
+	ActiveAccounts      *GaugeVec
+	NumSubs             *GaugeVec
+	SentMsgs            *CounterVec
+	SentBytes           *CounterVec
+	SentToClientMsgs    *CounterVec
+	SentToClientBytes   *CounterVec
+	RecvMsgs            *CounterVec
+	RecvBytes           *CounterVec
+	RecvFromClientMsgs  *CounterVec
+	RecvFromClientBytes *CounterVec
+	SlowConsumers       *GaugeVec
+	RTT                 *GaugeVec
+	Routes              *GaugeVec
+	Gateways            *GaugeVec
 
 	// Routes
 	RouteSentMsgs  *CounterVec
@@ -394,16 +399,22 @@ func (sc *StatzCollector) buildDescs() {
 	sc.descs.Uptime = newGaugeVec(newName("uptime"), "Server uptime gauge", sc.constLabels, sc.serverLabels)
 	sc.descs.Mem = newGaugeVec(newName("mem_bytes"), "Server memory gauge", sc.constLabels, sc.serverLabels)
 	sc.descs.GoMemLimit = newGaugeVec(newName("go_memlimit_bytes"), "Server GOMEMLIMIT gauge (0 if not set)", sc.constLabels, sc.serverLabels)
+	sc.descs.GoMaxProcs = newGaugeVec(newName("gomaxprocs"), "Server GOMAXPROCS gauge (maximum number of threads to use for running goroutines at once)", sc.constLabels, sc.serverLabels)
 	sc.descs.Cores = newGaugeVec(newName("core_count"), "Machine cores gauge", sc.constLabels, sc.serverLabels)
 	sc.descs.CPU = newGaugeVec(newName("cpu_percentage"), "Server cpu utilization gauge", sc.constLabels, sc.serverLabels)
 	sc.descs.Connections = newGaugeVec(newName("connection_count"), "Current number of client connections gauge", sc.constLabels, sc.serverLabels)
 	sc.descs.TotalConnections = newCounterVec(newName("total_connection_count"), "Total number of client connections serviced counter", sc.constLabels, sc.serverLabels)
 	sc.descs.ActiveAccounts = newGaugeVec(newName("active_account_count"), "Number of active accounts gauge", sc.constLabels, sc.serverLabels)
 	sc.descs.NumSubs = newGaugeVec(newName("subs_count"), "Current number of subscriptions gauge", sc.constLabels, sc.serverLabels)
-	sc.descs.SentMsgs = newCounterVec(newName("sent_msgs_count"), "Number of messages sent counter", sc.constLabels, sc.serverLabels)
-	sc.descs.SentBytes = newCounterVec(newName("sent_bytes"), "Number of bytes sent counter", sc.constLabels, sc.serverLabels)
-	sc.descs.RecvMsgs = newCounterVec(newName("recv_msgs_count"), "Number of messages received counter", sc.constLabels, sc.serverLabels)
-	sc.descs.RecvBytes = newCounterVec(newName("recv_bytes"), "Number of bytes received counter", sc.constLabels, sc.serverLabels)
+	// _total is the correct Prometheus suffix for cumulative counters; legacy _count names are kept to avoid breaking existing user dashboards
+	sc.descs.SentMsgs = newCounterVec(newName("sent_msgs_count"), "Number of messages sent by the server to all connections including clients, routes, gateways and leafnodes counter", sc.constLabels, sc.serverLabels)
+	sc.descs.SentBytes = newCounterVec(newName("sent_bytes"), "Number of bytes sent by the server to all connections including clients, routes, gateways and leafnodes counter", sc.constLabels, sc.serverLabels)
+	sc.descs.SentToClientMsgs = newCounterVec(newName("sent_to_client_msgs_total"), "Number of messages sent by the server to client connections (excludes routes, gateways, leafnodes) counter", sc.constLabels, sc.serverLabels)
+	sc.descs.SentToClientBytes = newCounterVec(newName("sent_to_client_bytes_total"), "Number of bytes sent by the server to client connections (excludes routes, gateways, leafnodes) counter", sc.constLabels, sc.serverLabels)
+	sc.descs.RecvMsgs = newCounterVec(newName("recv_msgs_count"), "Number of messages received by the server from all connections including clients, routes, gateways and leafnodes counter", sc.constLabels, sc.serverLabels)
+	sc.descs.RecvBytes = newCounterVec(newName("recv_bytes"), "Number of bytes received by the server from all connections including clients, routes, gateways and leafnodes counter", sc.constLabels, sc.serverLabels)
+	sc.descs.RecvFromClientMsgs = newCounterVec(newName("recv_from_client_msgs_total"), "Number of messages received by the server from client connections (excludes routes, gateways, leafnodes) counter", sc.constLabels, sc.serverLabels)
+	sc.descs.RecvFromClientBytes = newCounterVec(newName("recv_from_client_bytes_total"), "Number of bytes received by the server from client connections (excludes routes, gateways, leafnodes) counter", sc.constLabels, sc.serverLabels)
 	sc.descs.SlowConsumers = newGaugeVec(newName("slow_consumer_count"), "Number of slow consumers gauge", sc.constLabels, sc.serverLabels)
 	sc.descs.RTT = newGaugeVec(newName("rtt_nanoseconds"), "RTT in nanoseconds gauge", sc.constLabels, sc.serverLabels)
 	sc.descs.Routes = newGaugeVec(newName("route_count"), "Number of active routes gauge", sc.constLabels, sc.serverLabels)
@@ -1536,8 +1547,12 @@ func (sc *StatzCollector) MetricInfos() []MetricInfo {
 		sc.descs.NumSubs,
 		sc.descs.SentMsgs,
 		sc.descs.SentBytes,
+		sc.descs.SentToClientMsgs,
+		sc.descs.SentToClientBytes,
 		sc.descs.RecvMsgs,
 		sc.descs.RecvBytes,
+		sc.descs.RecvFromClientMsgs,
+		sc.descs.RecvFromClientBytes,
 		sc.descs.SlowConsumers,
 		sc.descs.RTT,
 		sc.descs.Routes,
@@ -1783,6 +1798,7 @@ func (sc *StatzCollector) Collect(ch chan<- prometheus.Metric) {
 				metrics.newGaugeMetric(sc.descs.Uptime, time.Since(sm.Stats.Start).Seconds(), labels)
 				metrics.newGaugeMetric(sc.descs.Mem, float64(sm.Stats.Mem), labels)
 				metrics.newGaugeMetric(sc.descs.GoMemLimit, float64(sm.Stats.MemLimit), labels)
+				metrics.newGaugeMetric(sc.descs.GoMaxProcs, float64(sm.Stats.MaxProcs), labels)
 				metrics.newGaugeMetric(sc.descs.Cores, float64(sm.Stats.Cores), labels)
 				metrics.newGaugeMetric(sc.descs.CPU, sm.Stats.CPU, labels)
 				metrics.newGaugeMetric(sc.descs.Connections, float64(sm.Stats.Connections), labels)
@@ -1791,8 +1807,12 @@ func (sc *StatzCollector) Collect(ch chan<- prometheus.Metric) {
 				metrics.newGaugeMetric(sc.descs.NumSubs, float64(sm.Stats.NumSubs), labels)
 				metrics.newCounterMetric(sc.descs.SentMsgs, float64(sm.Stats.Sent.Msgs), labels)
 				metrics.newCounterMetric(sc.descs.SentBytes, float64(sm.Stats.Sent.Bytes), labels)
+				metrics.newCounterMetric(sc.descs.SentToClientMsgs, float64(sm.Stats.SentToClients.Msgs), labels)
+				metrics.newCounterMetric(sc.descs.SentToClientBytes, float64(sm.Stats.SentToClients.Bytes), labels)
 				metrics.newCounterMetric(sc.descs.RecvMsgs, float64(sm.Stats.Received.Msgs), labels)
 				metrics.newCounterMetric(sc.descs.RecvBytes, float64(sm.Stats.Received.Bytes), labels)
+				metrics.newCounterMetric(sc.descs.RecvFromClientMsgs, float64(sm.Stats.ReceivedFromClients.Msgs), labels)
+				metrics.newCounterMetric(sc.descs.RecvFromClientBytes, float64(sm.Stats.ReceivedFromClients.Bytes), labels)
 				metrics.newGaugeMetric(sc.descs.SlowConsumers, float64(sm.Stats.SlowConsumers), labels)
 				metrics.newGaugeMetric(sc.descs.RTT, float64(sc.rtts[sm.Server.ID]), labels)
 				metrics.newGaugeMetric(sc.descs.Routes, float64(len(sm.Stats.Routes)), labels)
@@ -2117,9 +2137,9 @@ func (sc *StatzCollector) Collect(ch chan<- prometheus.Metric) {
 					metrics.newGaugeMetric(sc.descs.JetstreamServerMaxMemory, float64(jss.Data.Config.MaxMemory), jsServerLabelValues)
 					metrics.newGaugeMetric(sc.descs.JetstreamServerMaxStorage, float64(jss.Data.Config.MaxStore), jsServerLabelValues)
 
-					// Meta snaphost stats
-					if jss.Data.Meta != nil {
-						stats := jss.Data.Meta.Snapshot
+					// Meta snapshot stats
+					if meta := jss.Data.Meta; meta != nil && meta.Snapshot != nil {
+						stats := meta.Snapshot
 						metrics.newGaugeMetric(sc.descs.JetstreamMetaSnapshotPendingEntries,
 							float64(stats.PendingEntries), jsServerLabelValues)
 						metrics.newGaugeMetric(sc.descs.JetstreamMetaSnapshotPendingBytes,
@@ -2413,28 +2433,33 @@ func mapJSStreamDetailToStats(server *server.ServerInfo, accDetail *server.Accou
 	if sts == nil {
 		return nil
 	}
+	consumerCounts := make(map[string]float64, len(sts.jetstreamStreams))
+	for _, s := range sts.jetstreamStreams {
+		consumerCounts[s.streamName] = s.consumerCount
+	}
 	for _, stream := range accDetail.Streams {
 		var streamLeader string
 		if stream.Cluster != nil {
 			streamLeader = stream.Cluster.Leader
 		}
 		sas := streamAccountStats{
-			accountID:          accDetail.Id,
-			accountName:        accDetail.Name,
-			serverID:           server.ID,
-			serverName:         server.Name,
-			clusterName:        server.Cluster,
-			streamName:         stream.Name,
-			raftGroup:          stream.RaftGroup,
-			consumerCount:      float64(stream.State.Consumers),
-			replicaCount:       float64(stream.Config.Replicas),
-			streamMessages:     float64(stream.State.Msgs),
-			streamBytes:        float64(stream.State.Bytes),
-			streamFirstSeq:     float64(stream.State.FirstSeq),
-			streamLastSeq:      float64(stream.State.LastSeq),
-			streamSubjectCount: float64(stream.State.NumSubjects),
-			streamLeader:       streamLeader,
-			consumerStats:      make([]*consumerStats, 0),
+			accountID:           accDetail.Id,
+			accountName:         accDetail.Name,
+			serverID:            server.ID,
+			serverName:          server.Name,
+			clusterName:         server.Cluster,
+			streamName:          stream.Name,
+			raftGroup:           stream.RaftGroup,
+			consumerCount:       float64(stream.State.Consumers),
+			replicaCount:        float64(stream.Config.Replicas),
+			streamMessages:      float64(stream.State.Msgs),
+			streamBytes:         float64(stream.State.Bytes),
+			streamFirstSeq:      float64(stream.State.FirstSeq),
+			streamLastSeq:       float64(stream.State.LastSeq),
+			streamConsumerCount: consumerCounts[stream.Name],
+			streamSubjectCount:  float64(stream.State.NumSubjects),
+			streamLeader:        streamLeader,
+			consumerStats:       make([]*consumerStats, 0),
 		}
 
 		for _, consumer := range stream.Consumer {

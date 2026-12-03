@@ -397,8 +397,8 @@ func (o *serviceObsListener) observationHandler(m *nats.Msg) {
 
 func getTokenFromSubject(subject string, token int) (string, error) {
 	parts := strings.Split(subject, ".")
-	if token-1 > len(parts) {
-		return "", fmt.Errorf("invalid subject: %q: expected service name on token position %d", subject, token)
+	if token <= 0 || token > len(parts) {
+		return "", fmt.Errorf("invalid subject: %q: expected token on position %d", subject, token)
 	}
 	return parts[token-1], nil
 }
@@ -606,6 +606,13 @@ func (w *serviceObsFSWatcher) start() error {
 				if err := w.handleWatcherEvent(event); err != nil {
 					w.logger.Warn(err)
 				}
+			// Errors is unbuffered: fsnotify delivers no further events until an
+			// error is received or the watcher is closed
+			case err, ok := <-watcher.Errors:
+				if !ok {
+					return
+				}
+				w.logger.Warnf("service observations filesystem watcher error: %v", err)
 			case <-stopCh:
 				return
 			}
@@ -630,10 +637,12 @@ func (w *serviceObsFSWatcher) stop() {
 	w.watcher = nil
 }
 
+// startObservationsInDir logs entries that fail to load and continues the walk.
 func (w *serviceObsFSWatcher) startObservationsInDir() fs.WalkDirFunc {
 	return func(path string, info fs.DirEntry, err error) error {
 		if err != nil {
-			return err
+			w.logger.Warnf("could not read observation path: %s, error: %v", path, err)
+			return nil
 		}
 
 		// skip directories starting with '..'
@@ -656,10 +665,14 @@ func (w *serviceObsFSWatcher) startObservationsInDir() fs.WalkDirFunc {
 
 		obs, err := NewServiceObservationConfigFromFile(path)
 		if err != nil {
-			return fmt.Errorf("could not create observation from path: %s, error: %v", path, err)
+			w.logger.Warnf("could not create observation from path: %s, error: %v", path, err)
+			return nil
 		}
 
-		return w.om.Set(obs)
+		if err := w.om.Set(obs); err != nil {
+			w.logger.Warn(err)
+		}
+		return nil
 	}
 }
 

@@ -17,24 +17,31 @@ import (
 	"bufio"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/nats-io/nats-server/v2/server"
 	st "github.com/nats-io/nats-surveyor/test"
 	"github.com/nats-io/nats.go"
+	"github.com/prometheus/client_golang/prometheus"
 	io_prometheus_client "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
 	"github.com/prometheus/common/model"
 	"github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 )
 
 // Testing constants
@@ -225,11 +232,124 @@ func TestSurveyor_StartTwice(t *testing.T) {
 	if err = s.Start(); err != nil {
 		t.Fatalf("start error: %v", err)
 	}
+	s.Lock()
+	statzConn := s.conn.Conn()
+	s.Unlock()
 	s.Stop()
+	if !statzConn.IsClosed() {
+		t.Fatal("Stop left the statz connection open")
+	}
 	if err = s.Start(); err != nil {
 		t.Fatalf("second start error: %v", err)
 	}
 	s.Stop()
+}
+
+// The statz connection never gives up reconnecting, so starting a running
+// Surveyor must keep it rather than replace it.
+func TestSurveyor_StartWhileReconnecting(t *testing.T) {
+	ns := st.NewSingleServer(t)
+	defer ns.Shutdown()
+
+	opts := getTestOptions()
+	opts.URLs = ns.ClientURL()
+	opts.DisableHTTPServer = true
+	s, err := NewSurveyor(opts)
+	if err != nil {
+		t.Fatalf("couldn't create surveyor: %v", err)
+	}
+	if err = s.Start(); err != nil {
+		t.Fatalf("start error: %v", err)
+	}
+	defer s.Stop()
+	s.Lock()
+	statzConn := s.conn.Conn()
+	s.Unlock()
+
+	ns.Shutdown()
+	eventually(t, func() (string, error) {
+		if statzConn.IsConnected() {
+			return "waiting for disconnect", fmt.Errorf("status %v", statzConn.Status())
+		}
+		return "", nil
+	}, 5*time.Second, 10*time.Millisecond)
+	if err = s.Start(); err != nil {
+		t.Fatalf("start while reconnecting: %v", err)
+	}
+	if statzConn.IsClosed() {
+		t.Fatal("Start closed the reconnecting statz connection")
+	}
+}
+
+// A password rotated on the server and rolled back makes it reject the
+// credentials for a while. Nothing replaces a closed pooled connection, so it
+// must keep retrying.
+func TestSurveyor_PooledConnSurvivesAuthorizationViolation(t *testing.T) {
+	confFile := filepath.Join(t.TempDir(), "server.conf")
+	writeConf := func(pass string) {
+		t.Helper()
+		conf := fmt.Sprintf("listen: 127.0.0.1:-1\nauthorization { users: [ { user: app, password: %q } ] }\n", pass)
+		if err := os.WriteFile(confFile, []byte(conf), 0o600); err != nil {
+			t.Fatalf("write server config: %v", err)
+		}
+	}
+	writeConf("s3cret")
+	serverOpts, err := server.ProcessConfigFile(confFile)
+	if err != nil {
+		t.Fatalf("process server config: %v", err)
+	}
+	serverOpts.NoLog, serverOpts.NoSigs = true, true
+	ns, err := server.NewServer(serverOpts)
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	go ns.Start()
+	if !ns.ReadyForConnections(10 * time.Second) {
+		t.Fatal("server not ready")
+	}
+	defer ns.Shutdown()
+	reload := func(pass string) {
+		t.Helper()
+		writeConf(pass)
+		if err := ns.Reload(); err != nil {
+			t.Fatalf("reload server: %v", err)
+		}
+	}
+
+	opts := getTestOptions()
+	opts.URLs = ns.ClientURL()
+	opts.NATSOpts = []nats.Option{nats.ReconnectWait(50 * time.Millisecond)}
+	conn, err := newSurveyorConnPool(opts, prometheus.NewRegistry()).Get(&NatsContext{Username: "app", Password: "s3cret"})
+	if err != nil {
+		t.Fatalf("Get failed: %v", err)
+	}
+	defer conn.Close()
+	nc := conn.Conn()
+	if nc.Opts.MaxReconnect != -1 {
+		t.Fatalf("MaxReconnect = %d, want -1", nc.Opts.MaxReconnect)
+	}
+
+	reload("rotated")
+	eventually(t, func() (string, error) {
+		if nc.IsConnected() {
+			return "waiting for the server to reject the credentials", fmt.Errorf("status %v", nc.Status())
+		}
+		return "", nil
+	}, 5*time.Second, 10*time.Millisecond)
+	// without IgnoreAuthErrorAbort nats.go closes on the second rejection,
+	// within one ReconnectWait plus jitter
+	time.Sleep(time.Second)
+	if nc.IsClosed() {
+		t.Fatalf("connection closed while credentials were rejected: %v", nc.LastError())
+	}
+
+	reload("s3cret")
+	eventually(t, func() (string, error) {
+		if !nc.IsConnected() {
+			return "waiting for reconnect", fmt.Errorf("status %v", nc.Status())
+		}
+		return "", nil
+	}, 5*time.Second, 10*time.Millisecond)
 }
 
 func TestSurveyor_Account(t *testing.T) {
@@ -543,6 +663,67 @@ func TestSurveyor_Reconnect(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reconnect failed: %v.", err)
 	}
+}
+
+// fsnotify stops delivering events until a reported error is received, so the
+// config watchers must keep reading their Errors channel.
+func TestSurveyor_ConfigWatchersReadErrors(t *testing.T) {
+	js := st.NewJetStreamServer(t)
+	defer js.Shutdown()
+
+	opts := getTestOptions()
+	opts.URLs = js.ClientURL()
+	opts.DisableHTTPServer = true
+	opts.JetStreamConfigDir = t.TempDir()
+	opts.ObservationConfigDir = t.TempDir()
+	s, err := NewSurveyor(opts)
+	if err != nil {
+		t.Fatalf("couldn't create surveyor: %v", err)
+	}
+	if err = s.Start(); err != nil {
+		t.Fatalf("start error: %v", err)
+	}
+	defer s.Stop()
+
+	s.jsAdvisoryFSWatcher.Lock()
+	advErrors := s.jsAdvisoryFSWatcher.watcher.Errors
+	s.jsAdvisoryFSWatcher.Unlock()
+	s.serviceObsFSWatcher.Lock()
+	obsErrors := s.serviceObsFSWatcher.watcher.Errors
+	s.serviceObsFSWatcher.Unlock()
+
+	for name, errs := range map[string]chan error{"advisories": advErrors, "observations": obsErrors} {
+		// a second error is only received if the watcher keeps running
+		for range 2 {
+			select {
+			case errs <- errors.New("injected watcher error"):
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s watcher did not receive the error", name)
+			}
+		}
+	}
+
+	// configs written afterwards must still load; waiting for them also orders
+	// the injected sends before fsnotify closes Errors when the watchers stop
+	advFile := filepath.Join(opts.JetStreamConfigDir, "c.json")
+	obsFile := filepath.Join(opts.ObservationConfigDir, "c.json")
+	for path, content := range map[string]string{advFile: `{"name":"global"}`, obsFile: `{"name":"svc","topic":"svc.topic"}`} {
+		tmp := filepath.Join(t.TempDir(), "c.json")
+		if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		if err := os.Rename(tmp, path); err != nil {
+			t.Fatalf("move config: %v", err)
+		}
+	}
+	eventually(t, func() (string, error) {
+		_, adv := s.JetStreamAdvisoryManager().ConfigMap()[advFile]
+		_, obs := s.ServiceObservationManager().ConfigMap()[obsFile]
+		if !adv || !obs {
+			return "waiting for configs written after the errors", fmt.Errorf("advisory loaded: %v, observation loaded: %v", adv, obs)
+		}
+		return "", nil
+	}, defaultWaitFor, defaultTick)
 }
 
 func TestSurveyor_ClientTLSFail(t *testing.T) {
@@ -859,6 +1040,79 @@ func TestSurveyor_Concurrent(t *testing.T) {
 			t.Fatalf("Expected that singleflight should have prevented concurrent polling,"+
 				" and all uptime values to be the same. "+
 				"Got baseVal: %v. current value: %v (GOMAXPROCS=%d)", baseVal, v, runtime.GOMAXPROCS(0))
+		}
+	}
+}
+
+// A config file or directory that cannot be loaded must not stop the rest of
+// the config directory from loading.
+func TestSurveyor_ConfigDirSkipsFailingEntries(t *testing.T) {
+	js := st.NewJetStreamServer(t)
+	defer js.Shutdown()
+
+	// each failing entry sorts before a valid one, which an aborted walk
+	// would leave unloaded
+	setUpDir := func(good, badAuth string) (string, []string) {
+		dir := t.TempDir()
+		for name, content := range map[string]string{
+			"a_invalid.json":    `{}`,
+			"b_good.json":       good,
+			"c_badauth.json":    badAuth,
+			"d_good.json":       good,
+			"f_sub/g_good.json": good,
+		} {
+			path := filepath.Join(dir, name)
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatalf("create config dir: %v", err)
+			}
+			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+		}
+		unreadable := filepath.Join(dir, "e_unreadable")
+		if err := os.Mkdir(unreadable, 0o000); err != nil {
+			t.Fatalf("create unreadable dir: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(unreadable, 0o700) })
+		return dir, []string{
+			filepath.Join(dir, "b_good.json"),
+			filepath.Join(dir, "d_good.json"),
+			filepath.Join(dir, "f_sub", "g_good.json"),
+		}
+	}
+	advDir, wantAdv := setUpDir(`{"name":"a","username":"a","password":"a"}`, `{"name":"z","username":"z","password":"z"}`)
+	obsDir, wantObs := setUpDir(`{"name":"a","topic":"a.topic","username":"a","password":"a"}`, `{"name":"z","topic":"z.topic","username":"z","password":"z"}`)
+
+	logger, logs := logtest.NewNullLogger()
+	opts := getTestOptions()
+	opts.URLs = js.ClientURL()
+	opts.DisableHTTPServer = true
+	opts.Logger = logger
+	opts.JetStreamConfigDir = advDir
+	opts.ObservationConfigDir = obsDir
+	s, err := NewSurveyor(opts)
+	if err != nil {
+		t.Fatalf("couldn't create surveyor: %v", err)
+	}
+	if err = s.Start(); err != nil {
+		t.Fatalf("start error: %v", err)
+	}
+	defer s.Stop()
+
+	if got := slices.Sorted(maps.Keys(s.JetStreamAdvisoryManager().ConfigMap())); !slices.Equal(got, wantAdv) {
+		t.Errorf("loaded advisories %v, want %v", got, wantAdv)
+	}
+	if got := slices.Sorted(maps.Keys(s.ServiceObservationManager().ConfigMap())); !slices.Equal(got, wantObs) {
+		t.Errorf("loaded observations %v, want %v", got, wantObs)
+	}
+	for _, failing := range []string{
+		filepath.Join(advDir, "a_invalid.json"), filepath.Join(advDir, "c_badauth.json"),
+		filepath.Join(obsDir, "a_invalid.json"), filepath.Join(obsDir, "c_badauth.json"),
+	} {
+		if !slices.ContainsFunc(logs.AllEntries(), func(e *logrus.Entry) bool {
+			return e.Level == logrus.WarnLevel && strings.Contains(e.Message, failing)
+		}) {
+			t.Errorf("no warning logged for %s", failing)
 		}
 	}
 }
